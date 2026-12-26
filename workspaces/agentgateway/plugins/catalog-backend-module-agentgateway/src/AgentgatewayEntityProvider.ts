@@ -25,7 +25,10 @@ import {
   EntityProvider,
   EntityProviderConnection,
 } from '@backstage/plugin-catalog-node';
-import { AgentgatewayOverview } from '@backstage-community/plugin-agentgateway-common';
+import {
+  AgentgatewayOverview,
+  ResourceSummary,
+} from '@backstage-community/plugin-agentgateway-common';
 import { overviewToEntities, TransformOptions } from './transform';
 
 const PROVIDER_NAME = 'agentgateway';
@@ -73,34 +76,35 @@ export class AgentgatewayEntityProvider implements EntityProvider {
   }
 
   /**
-   * Fetches the overview and replaces all entities owned by this provider. If a
-   * cluster's state is unknown, entities are only added or updated.
+   * Fetches the overview and replaces all entities owned by this provider. While
+   * any cluster is unreachable, only entities of the reachable ones are added or
+   * updated, and none are removed.
    */
   async refresh(): Promise<void> {
     if (!this.connection) {
       throw new Error('agentgateway entity provider is not connected');
     }
     const overview = await this.fetchOverview();
-    // Clusters not read since the backend started: their resources are unknown,
-    // not gone, so entities must not be removed.
-    let incomplete = false;
+    // The overview has this replica's last known state of an unreachable cluster.
+    // Another replica may have synced a newer one, so leave its entities alone.
+    const unreachable = new Set<string>();
     for (const c of overview.clusters.filter(x => !x.reachable)) {
-      if (!c.lastSuccessAt) {
-        incomplete = true;
-      }
+      unreachable.add(c.name);
       this.deps.logger.warn(
-        `agentgateway cluster ${c.name} is unreachable (${c.error}); ${
-          c.lastSuccessAt
-            ? 'using its last known state'
-            : 'its state is unknown, so no entities are removed'
-        }`,
+        `agentgateway cluster ${c.name} is unreachable (${c.error}); keeping its existing entities, and no entities are removed until it can be read`,
       );
     }
-    const entities = overviewToEntities(overview, this.deps.options).map(
-      entity => ({ entity, locationKey: `${PROVIDER_NAME}-provider` }),
-    );
+    const isCurrent = (x: ResourceSummary) => !unreachable.has(x.ref.cluster);
+    const entities = overviewToEntities(
+      {
+        ...overview,
+        gateways: overview.gateways.filter(isCurrent),
+        backends: overview.backends.filter(isCurrent),
+      },
+      this.deps.options,
+    ).map(entity => ({ entity, locationKey: `${PROVIDER_NAME}-provider` }));
     await this.connection.applyMutation(
-      incomplete
+      unreachable.size > 0
         ? { type: 'delta', added: entities, removed: [] }
         : { type: 'full', entities },
     );

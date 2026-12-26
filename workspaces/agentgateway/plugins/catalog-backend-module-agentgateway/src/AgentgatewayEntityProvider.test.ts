@@ -85,32 +85,96 @@ describe('AgentgatewayEntityProvider', () => {
     );
   });
 
-  it('removes entities only when the state of every cluster is known', async () => {
-    const down = { name: 'eu', reachable: false, error: 'timeout' };
-    const respond = (cluster: object) => async () =>
-      new Response(
-        JSON.stringify({
-          ...overview,
-          clusters: [...overview.clusters, cluster],
-        }),
-      );
+  const cluster = (name: string, status: object = { reachable: true }) => ({
+    name,
+    ...status,
+  });
+  const gateway = (clusterName: string, name: string, owner = 'team-a') => ({
+    ...overview.gateways[0],
+    ref: { ...overview.gateways[0].ref, cluster: clusterName, name },
+    owner,
+  });
+  const respond = (clusters: object[], gateways: object[]) => async () =>
+    new Response(
+      JSON.stringify({ clusters, gateways, backends: [], policies: [] }),
+    );
 
-    // Never read since startup, e.g. Backstage restarted during an outage.
-    const unknown = setup(respond(down));
-    await unknown.provider.connect(unknown.connection);
-    expect(unknown.connection.applyMutation).toHaveBeenCalledWith({
-      type: 'delta',
-      added: Array(6).fill(expect.anything()),
-      removed: [],
+  it.each([
+    ['never read by this replica', {}],
+    ['read before the outage', { lastSuccessAt: '2026-01-01T00:00:00.000Z' }],
+  ])(
+    'only updates reachable clusters when another one is down: %s',
+    async (_, status) => {
+      const { provider, connection } = setup(
+        respond(
+          [
+            cluster('us'),
+            cluster('eu', { reachable: false, error: 'timeout', ...status }),
+          ],
+          [gateway('us', 'gw'), gateway('eu', 'gw')],
+        ),
+      );
+      await provider.connect(connection);
+      expect(connection.applyMutation).toHaveBeenCalledTimes(1);
+      expect(connection.applyMutation).toHaveBeenCalledWith({
+        type: 'delta',
+        added: [
+          expect.objectContaining({
+            entity: expect.objectContaining({
+              metadata: expect.objectContaining({
+                annotations: expect.objectContaining({
+                  'backstage.io/managed-by-location':
+                    expect.stringContaining('agentgateway:us/'),
+                }),
+              }),
+            }),
+          }),
+        ],
+        removed: [],
+      });
+    },
+  );
+
+  it('keeps newer entities when a replica with an older snapshot syncs during an outage', async () => {
+    // Stands in for the catalog database, which all replicas share.
+    const catalog = new Map<string, unknown>();
+    const sync = async (response: () => Promise<Response>) => {
+      const { provider, connection } = setup(response);
+      connection.applyMutation.mockImplementation(async mutation => {
+        if (mutation.type === 'full') {
+          catalog.clear();
+        }
+        const items =
+          mutation.type === 'full' ? mutation.entities : mutation.added;
+        items.forEach(({ entity }) =>
+          catalog.set(entity.metadata.title!, entity.spec?.owner),
+        );
+      });
+      await provider.connect(connection);
+    };
+    const down = cluster('eu', {
+      reachable: false,
+      error: 'timeout',
+      lastSuccessAt: '2026-01-01T00:00:00.000Z',
     });
 
-    // Read before the outage, so its last known state is in the overview.
-    const known = setup(
-      respond({ ...down, lastSuccessAt: '2026-01-01T00:00:00.000Z' }),
-    );
-    await known.provider.connect(known.connection);
-    expect(known.connection.applyMutation).toHaveBeenCalledWith(
-      expect.objectContaining({ type: 'full' }),
-    );
+    // Replica A has read the latest state: "new" was added, "deleted" is gone
+    // and "changed" has another owner.
+    const latest = [gateway('eu', 'changed', 'team-b'), gateway('eu', 'new')];
+    await sync(respond([cluster('eu')], latest));
+    const expected = new Map([
+      ['changed', 'team-b'],
+      ['new', 'team-a'],
+    ]);
+    expect(catalog).toEqual(expected);
+
+    // Replica B last read the cluster before those changes.
+    const outdated = [gateway('eu', 'changed'), gateway('eu', 'deleted')];
+    await sync(respond([down], outdated));
+    expect(catalog).toEqual(expected);
+
+    // Removals resume once the cluster can be read again.
+    await sync(respond([cluster('eu')], [gateway('eu', 'new')]));
+    expect(catalog).toEqual(new Map([['new', 'team-a']]));
   });
 });

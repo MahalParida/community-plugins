@@ -61,4 +61,4 @@ metadata:
 
 Make sure your catalog `rules` allow the `Component`, `API` and `Resource` kinds.
 
-If the backend plugin can't be reached, the provider logs a warning and keeps the existing entities until the next successful sync. If a cluster has been unreachable since the backend started, entities are added and updated but not removed until that cluster can be read.
+If the backend plugin can't be reached, the provider logs a warning and keeps the existing entities until the next successful sync. While a cluster is unreachable, its entities stay as they are. Entities of the other clusters are still added and updated, but none are removed until every cluster can be read again.
